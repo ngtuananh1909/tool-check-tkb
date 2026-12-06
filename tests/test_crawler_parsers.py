@@ -555,5 +555,84 @@ class CrawlerParserTests(unittest.TestCase):
         self.assertEqual(rows[1]["end_period"], 9)
 
 
+class CrawlerExamDelegationTests(unittest.TestCase):
+    class _FakeFrame:
+        def __init__(self, html: str) -> None:
+            self._html = html
+
+        def content(self) -> str:
+            return self._html
+
+    class _FakePage:
+        def __init__(self, html: str, frames: list | None = None) -> None:
+            self._html = html
+            self.main_frame = self
+            self.frames = [self, *(frames or [])]
+
+        def content(self) -> str:
+            return self._html
+
+    def test_parse_exam_table_delegates_to_shared_parser_and_filters_notes(self) -> None:
+        html = """
+        <html><body>
+          <div class="wrapper">
+            <p><b>GHI CHÚ LỊCH THI</b></p>
+            <table id="LichThi1_CuoiKyTable">
+              <tr class="Headerrow"><td>Thứ 2|Monday</td></tr>
+              <tr class="rowContent">
+                <td>
+                  <p><b>Hệ cơ sở dữ liệu</b></p>
+                  <p>Ngày thi|Date: 09/12/2026</p>
+                  <p>Giờ thi|Time: 07:30</p>
+                  <p>Phòng|Room: B306-A</p>
+                  <p>Thời lượng|Duration: 90 phút</p>
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  <p><b>GHI CHÚ LỊCH THI</b></p>
+                  Ngày thi: 09/12/2026 - Giờ thi: 07:30 - Phòng: A101
+                </td>
+              </tr>
+            </table>
+          </div>
+          <table id="LichThi1_GiuaKyTable">
+            <tr class="Headerrow"><td>Thứ 2|Monday</td></tr>
+            <tr class="rowContent">
+              <td>
+                <p><b>Mạng máy tính</b></p>
+                Ngày thi|Date: 20/10/2026<br/>
+                Giờ thi|Time: 09:00<br/>
+                Phòng|Room: A202
+              </td>
+            </tr>
+          </table>
+        </body></html>
+        """
+        page = self._FakePage(html)
+
+        cuoi_ky = _parse_exam_table(page, tab_arg="1", default_exam_type="Cuối kỳ")
+        self.assertEqual(len(cuoi_ky), 1)
+        self.assertEqual(cuoi_ky[0]["subject_name"], "Hệ cơ sở dữ liệu")
+        self.assertEqual(cuoi_ky[0]["end_time"], "09:00")
+        self.assertEqual(cuoi_ky[0]["exam_type"], "Cuối kỳ")
+
+        giua_ky = _parse_exam_table(page, tab_arg="0", default_exam_type="Giữa kỳ")
+        self.assertEqual(len(giua_ky), 1)
+        self.assertEqual(giua_ky[0]["subject_name"], "Mạng máy tính")
+        self.assertEqual(giua_ky[0]["exam_type"], "Giữa kỳ")
+
+    def test_parse_exam_table_reads_iframe_content_and_shared_cell_fixture(self) -> None:
+        fixture_path = Path(__file__).parent / "fixtures" / "tdtu" / "exams_final_grid_shared_cell.html"
+        frame = self._FakeFrame(f"<html><body>{fixture_path.read_text(encoding='utf-8')}</body></html>")
+        page = self._FakePage("<html><body><p>Host page</p></body></html>", frames=[frame])
+
+        rows = _parse_exam_table(page, tab_arg="1", default_exam_type="Cuối kỳ")
+        by_subject = {row["subject_name"]: row for row in rows}
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(by_subject["Kinh tế chính trị Mác-Lênin"]["exam_room"], "A608")
+        self.assertEqual(by_subject["Cấu trúc dữ liệu và giải thuật"]["end_time"], "11:00")
+
+
 if __name__ == "__main__":
     unittest.main()

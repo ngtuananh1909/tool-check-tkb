@@ -30,6 +30,8 @@ from tdtu import (
     fetch_schedule_http,
     get_current_semester_http,
 )
+from tdtu.exams.parser import parse_exam_html, validate_exam_tab_structure
+from tdtu.exceptions import TDTUParsingError
 from tdtu.schedule.parser import parse_week_start
 from time_utils import local_today
 
@@ -915,234 +917,63 @@ def _extract_exam_date_from_text(text: str) -> str:
     return parsed.isoformat()
 
 
-def _parse_exam_table(page) -> list[dict]:
-    """Parse exam rows from any table with exam-like headers on current page/frames."""
-    script = r"""
-        () => {
-            const contexts = [document, ...Array.from(document.querySelectorAll("iframe")).map((f) => {
-                try { return f.contentDocument; } catch { return null; }
-            }).filter(Boolean)];
-
-            const rows = [];
-            const parseDate = (text) => {
-                const m = (text || "").match(/(\d{1,2})[\/\.-](\d{1,2})(?:[\/\.-](\d{2,4}))?/);
-                if (!m) return "";
-                const d = parseInt(m[1], 10);
-                const mo = parseInt(m[2], 10);
-                let y = m[3] ? parseInt(m[3], 10) : (new Date()).getFullYear();
-                if (y < 100) y += 2000;
-                if (!d || !mo || !y) return "";
-                return `${String(y).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
-            };
-            const parseTime = (text) => {
-                const m = (text || "").match(/(\d{1,2})[:h](\d{2})/i);
-                if (!m) return "";
-                return `${String(parseInt(m[1], 10)).padStart(2, "0")}:${m[2]}`;
-            };
-
-            for (const doc of contexts) {
-                for (const table of Array.from(doc.querySelectorAll("table"))) {
-                    const head = Array.from(table.querySelectorAll("tr:first-child th, tr:first-child td"))
-                        .map((c) => (c.innerText || "").trim().toLowerCase());
-                    const allHead = head.join(" ");
-                    const hasSubject = /(^|\s)(môn|mon|subject)($|\s|\|)/i.test(allHead) && !/monday/i.test(allHead);
-                    const hasDate = /(ngày|ngay|date)/.test(allHead);
-                    const hasTime = /(giờ|gio|time)/.test(allHead);
-                    if (!hasSubject || (!hasDate && !hasTime)) continue;
-
-                    const idxSubject = head.findIndex((h) => /(^|\s)(môn|mon|subject)($|\s|\|)/i.test(h) && !/monday/i.test(h));
-                    const idxDate = head.findIndex((h) => /(ngày|ngay|date)/.test(h));
-                    const idxTime = head.findIndex((h) => /(giờ|gio|time)/.test(h));
-                    const idxRoom = head.findIndex((h) => /(phòng|phong|room)/.test(h));
-                    const idxType = head.findIndex((h) => /(hình thức|hinh thuc|type|loại|loai)/.test(h));
-
-                    const trs = Array.from(table.querySelectorAll("tr")).slice(1);
-                    for (const tr of trs) {
-                        const tds = Array.from(tr.querySelectorAll("td")).map((c) => (c.innerText || "").trim());
-                        if (!tds.length) continue;
-                        const subject = idxSubject >= 0 ? (tds[idxSubject] || "") : "";
-                        if (!subject) continue;
-                        const dateText = idxDate >= 0 ? (tds[idxDate] || "") : tds.join(" ");
-                        const dateIso = parseDate(dateText);
-                        if (!dateIso) continue;
-                        const timeText = idxTime >= 0 ? (tds[idxTime] || "") : tds.join(" ");
-                        const start = parseTime(timeText);
-                        let end = "";
-                        const range = (timeText || "").match(
-                            /(\d{1,2}[:h]\d{2})\s*(?:-|–|—|to|đến|den|->|~)\s*(\d{1,2}[:h]\d{2})/i
-                        );
-                        if (range) {
-                            end = parseTime(range[2]);
-                        }
-                        rows.push({
-                            subject_name: subject,
-                            exam_date: dateIso,
-                            start_time: start,
-                            end_time: end,
-                            exam_room: idxRoom >= 0 ? (tds[idxRoom] || "") : "",
-                            exam_type: idxType >= 0 ? (tds[idxType] || "") : "",
-                            notes: "Crawled from exam schedule",
-                        });
-                    }
-                }
-            }
-            return rows;
-        }
-    """
+def _parse_exam_table(
+    page,
+    *,
+    tab_arg: str | None = None,
+    default_exam_type: str = "",
+    semester_hint: str = "",
+) -> list[dict]:
+    """Parse exam rows from current page/frames via unified tdtu.exams.parser."""
+    html_docs: list[str] = []
     try:
-        rows = page.evaluate(script) or []
+        main_html = page.content()
+        if main_html:
+            html_docs.append(main_html)
     except Exception:
-        rows = []
+        pass
 
-    rows.extend(_parse_exam_grid_cells(page))
+    try:
+        frames = getattr(page, "frames", None) or []
+        main_frame = getattr(page, "main_frame", None)
+        for frame in frames:
+            if main_frame is not None and frame == main_frame:
+                continue
+            try:
+                frame_html = frame.content()
+                if frame_html:
+                    html_docs.append(frame_html)
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    has_scoped_table = (
+        tab_arg is not None
+        and any(validate_exam_tab_structure(html, tab_arg) for html in html_docs)
+    )
+    effective_tab_arg = tab_arg if has_scoped_table else None
+
+    rows: list[dict] = []
+    for html in html_docs:
+        try:
+            rows.extend(
+                parse_exam_html(
+                    html,
+                    default_exam_type=default_exam_type,
+                    semester_hint=semester_hint,
+                    tab_arg=effective_tab_arg,
+                )
+            )
+        except TDTUParsingError as exc:
+            logger.warning("Exam HTML parsing failed for tab_arg=%s: %s", effective_tab_arg, exc)
+
     return _deduplicate_exam_rows(rows)
 
 
 def _parse_exam_grid_cells(page) -> list[dict]:
-    """Parse exam rows from grid-style cells containing Ngay thi/Gio thi text."""
-    script = r"""
-        () => {
-            const contexts = [document, ...Array.from(document.querySelectorAll("iframe")).map((f) => {
-                try { return f.contentDocument; } catch { return null; }
-            }).filter(Boolean)];
-
-            const rows = [];
-            const parseDateIso = (text) => {
-                const m = (text || "").match(/(\d{1,2})[\/\.-](\d{1,2})(?:[\/\.-](\d{2,4}))?/);
-                if (!m) return "";
-                const d = parseInt(m[1], 10);
-                const mo = parseInt(m[2], 10);
-                let y = m[3] ? parseInt(m[3], 10) : (new Date()).getFullYear();
-                if (y < 100) y += 2000;
-                if (!d || !mo || !y) return "";
-                return `${String(y).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
-            };
-            const parseTime = (text) => {
-                const m = (text || "").match(/(\d{1,2})[:h](\d{2})/i);
-                if (!m) return "";
-                return `${String(parseInt(m[1], 10)).padStart(2, "0")}:${m[2]}`;
-            };
-
-            const isCardHeader = (node) => node.nodeType === 1
-                && (node.tagName === "P" || node.querySelector("p") !== null);
-            const nodeText = (node) => {
-                if (node.nodeType === 3) return node.textContent || "";
-                if (node.nodeType !== 1) return "";
-                if (node.tagName === "BR") return "\n";
-                return node.innerText || "";
-            };
-            // The portal renders every exam on the same weekday inside one <td>;
-            // each card starts with a coloured <span> that wraps the subject <p>.
-            const splitCards = (cell) => {
-                const children = Array.from(cell.childNodes);
-                if (children.filter(isCardHeader).length < 2) {
-                    return [{ root: cell, text: (cell.innerText || "").trim() }];
-                }
-                const cards = [{ root: null, parts: [] }];
-                for (const child of children) {
-                    if (isCardHeader(child)) {
-                        if (cards[cards.length - 1].root !== null) {
-                            cards.push({ root: null, parts: [] });
-                        }
-                        cards[cards.length - 1].root = child;
-                    }
-                    cards[cards.length - 1].parts.push(nodeText(child));
-                }
-                return cards.map((card) => ({ root: card.root, text: card.parts.join("").trim() }));
-            };
-
-            for (const doc of contexts) {
-                const cells = Array.from(doc.querySelectorAll("td, div"));
-                for (const card of cells.flatMap(splitCards)) {
-                    const text = card.text;
-                    if (!text) continue;
-
-                    const lowered = text.toLowerCase();
-                    if (!/(ngày\s*thi|ngay\s*thi|date)/i.test(lowered)) continue;
-                    if (!/(giờ\s*thi|gio\s*thi|time)/i.test(lowered)) continue;
-
-                    let subject = "";
-                    const pOrB = card.root.matches("p") ? card.root : card.root.querySelector("p, b");
-                    if (pOrB) {
-                        const clone = pOrB.cloneNode(true);
-                        clone.querySelectorAll(".lbl-lang").forEach((el) => el.remove());
-                        subject = (clone.innerText || "").trim();
-                    }
-                    if (!subject) {
-                        const lines = text
-                            .split("\n")
-                            .map((line) => (line || "").trim())
-                            .filter((line) => line.length > 0);
-                        if (lines.length > 0) {
-                            subject = (lines[0] || "").split("|")[0].trim();
-                        }
-                    }
-                    subject = subject.split("|")[0].trim();
-                    if (!subject) continue;
-
-                    const dateMatch = text.match(/(?:ngày\s*thi|ngay\s*thi|date)[^\d]*(\d{1,2}[\/\.-]\d{1,2}(?:[\/\.-]\d{2,4})?)/i);
-                    const examDate = dateMatch ? parseDateIso(dateMatch[1]) : parseDateIso(text);
-                    if (!examDate) continue;
-
-                    const timeMatch = text.match(/(?:giờ\s*thi|gio\s*thi|time)[^\d]*(\d{1,2}[:h]\d{2})/i);
-                    const start = timeMatch ? parseTime(timeMatch[1]) : parseTime(text);
-
-                    let end = "";
-                    const range = (text || "").match(
-                        /(\d{1,2}[:h]\d{2})\s*(?:-|–|—|to|đến|den|->|~)\s*(\d{1,2}[:h]\d{2})/i
-                    );
-                    if (range) {
-                        end = parseTime(range[2]);
-                    } else if (start) {
-                        const durMatch = text.match(/(?:thời\s*lượng|duration)[^\d]*(\d+)\s*(?:phút|minute|m|min)?/i);
-                        if (durMatch) {
-                            const durMins = parseInt(durMatch[1], 10);
-                            const parts = start.split(":");
-                            const totalMins = parseInt(parts[0], 10) * 60 + parseInt(parts[1], 10) + durMins;
-                            const eh = Math.floor(totalMins / 60) % 24;
-                            const em = totalMins % 60;
-                            end = `${String(eh).padStart(2, "0")}:${String(em).padStart(2, "0")}`;
-                        }
-                    }
-
-                    let room = "";
-                    const roomMatch = text.match(/(?:phòng\s*thi|phong\s*thi|phòng|room)\s*(?:\|[^\n:]*)?[:\-]?\s*([A-Za-z0-9_\.-]+)/i);
-                    if (roomMatch) {
-                        room = roomMatch[1].trim();
-                    }
-
-                    const codeMatch = text.match(/\((\d{5,7})\)/);
-                    const code = codeMatch ? codeMatch[1] : "";
-                    const grpMatch = text.match(/(?:nhóm|group)\s*(?:\|[^\n:]*)?[:\-]?\s*(\w+)/i);
-                    const grp = grpMatch ? grpMatch[1] : "";
-                    const subgrpMatch = text.match(/(?:tổ|sub-group)\s*(?:\|[^\n:]*)?[:\-]?\s*(\w+)/i);
-                    const subgrp = subgrpMatch ? subgrpMatch[1] : "";
-
-                    const notesParts = ["Crawled from exam grid"];
-                    if (code) notesParts.push(`Mã MH: ${code}`);
-                    if (grp) notesParts.push(`Nhóm: ${grp}`);
-                    if (subgrp) notesParts.push(`Tổ: ${subgrp}`);
-
-                    rows.push({
-                        subject_name: subject,
-                        exam_date: examDate,
-                        start_time: start,
-                        end_time: end,
-                        exam_room: room,
-                        exam_type: "",
-                        notes: notesParts.join(" - "),
-                    });
-                }
-            }
-
-            return rows;
-        }
-    """
-
-    try:
-        return page.evaluate(script) or []
-    except Exception:
-        return []
+    """Deprecated wrapper; exam grid parsing is unified in _parse_exam_table -> tdtu.exams.parser."""
+    return _parse_exam_table(page)
 
 
 def _parse_exam_table_with_filters(page) -> list[dict]:
@@ -1165,8 +996,14 @@ def _parse_exam_table_with_filters(page) -> list[dict]:
                 page.wait_for_load_state("domcontentloaded", timeout=30_000)
 
             _scroll_exam_page_to_bottom(page)
-            rows = _parse_exam_table(page)
             exam_type_text = str(target.get("text") or "").strip()
+            tab_arg = "0" if target["group"] == "midterm" else "1"
+            rows = _parse_exam_table(
+                page,
+                tab_arg=tab_arg,
+                default_exam_type=exam_type_text,
+                semester_hint=semester_label,
+            )
             if exam_type_text:
                 for row in rows:
                     if not str(row.get("exam_type") or "").strip():
@@ -1180,7 +1017,7 @@ def _parse_exam_table_with_filters(page) -> list[dict]:
         if semester_changed:
             page.wait_for_load_state("domcontentloaded", timeout=30_000)
         _scroll_exam_page_to_bottom(page)
-        return _parse_exam_table(page)
+        return _parse_exam_table(page, semester_hint=semester_label)
 
     combined_rows: list[dict] = []
     for target in type_targets:
@@ -1189,8 +1026,15 @@ def _parse_exam_table_with_filters(page) -> list[dict]:
             page.wait_for_load_state("domcontentloaded", timeout=30_000)
 
         _scroll_exam_page_to_bottom(page)
-        rows = _parse_exam_table(page)
         exam_type_text = str(target.get("text") or "").strip()
+        group = target.get("group") or _exam_type_group(exam_type_text)
+        tab_arg = "0" if group == "midterm" else ("1" if group == "final" else None)
+        rows = _parse_exam_table(
+            page,
+            tab_arg=tab_arg,
+            default_exam_type=exam_type_text,
+            semester_hint=semester_label,
+        )
         if exam_type_text:
             for row in rows:
                 if not str(row.get("exam_type") or "").strip():
