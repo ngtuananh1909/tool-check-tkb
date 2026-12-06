@@ -261,6 +261,87 @@ class TestExamParser(unittest.TestCase):
         exams = parse_exam_html(empty_grid_html, default_exam_type="Cuối kỳ", tab_arg="1")
         self.assertEqual(exams, [])
 
+    def test_ignores_note_and_legend_blocks(self) -> None:
+        html_with_notes = """
+        <table id="LichThi1_CuoiKyTable">
+            <tr class="Headerrow">
+                <td>Thứ 2|Monday</td>
+                <td>Thứ 3|Tuesday</td>
+            </tr>
+            <tr class="rowContent">
+                <td class="cell">
+                    <span><p><b>Hệ cơ sở dữ liệu</b></p></span>
+                    <br/>(502051)<br/>
+                    Ngày thi|Date: 09/12/2026<br/>
+                    Giờ thi|Time: 07:30<br/>
+                    Phòng|Room: B306-A<br/>
+                    Thời lượng|Duration: 90 phút
+                </td>
+                <td class="cell"></td>
+            </tr>
+            <tr>
+                <td colspan="2">
+                    <p><b>GHI CHÚ LỊCH THI</b></p>
+                    Sinh viên xem Ngày thi 09/12/2026 và Giờ thi 07:30 tại phòng A101.
+                </td>
+            </tr>
+            <tr>
+                <td colspan="2">
+                    Lưu ý: Nếu trùng ngày thi 10/12/2026 hoặc giờ thi 09:30 vui lòng liên hệ phòng khảo thí.
+                </td>
+            </tr>
+        </table>
+        """
+        exams = parse_exam_html(html_with_notes, default_exam_type="Cuối kỳ", tab_arg="1")
+        self.assertEqual(len(exams), 1)
+        self.assertEqual(exams[0]["subject_name"], "Hệ cơ sở dữ liệu")
+
+    def test_single_exam_card_with_multiple_p_tags_is_not_split(self) -> None:
+        multi_p_html = """
+        <table id="LichThi1_CuoiKyTable">
+            <tr class="Headerrow">
+                <td>Thứ 2|Monday</td>
+            </tr>
+            <tr class="rowContent">
+                <td class="cell">
+                    <p><b>Hệ cơ sở dữ liệu</b></p>
+                    <p>(502051)</p>
+                    <p>Ngày thi|Date: 09/12/2026</p>
+                    <p>Giờ thi|Time: 07:30 - 09:00</p>
+                    <p>Phòng|Room: B306-A</p>
+                </td>
+            </tr>
+        </table>
+        """
+        exams = parse_exam_html(multi_p_html, default_exam_type="Cuối kỳ", tab_arg="1")
+        self.assertEqual(len(exams), 1)
+        self.assertEqual(exams[0]["subject_name"], "Hệ cơ sở dữ liệu")
+        self.assertEqual(exams[0]["exam_date"], "2026-12-09")
+        self.assertEqual(exams[0]["start_time"], "07:30")
+        self.assertEqual(exams[0]["end_time"], "09:00")
+        self.assertEqual(exams[0]["exam_room"], "B306-A")
+
+    def test_outer_wrapper_div_does_not_duplicate_or_emit_note(self) -> None:
+        wrapped_html = """
+        <div id="exam-wrapper">
+            <p><b>GHI CHÚ LỊCH THI</b></p>
+            <div class="exam-card">
+                <p><b>Mạng máy tính</b></p>
+                Ngày thi|Date: 12/12/2026<br/>
+                Giờ thi|Time: 13:30<br/>
+                Phòng|Room: C202<br/>
+                Thời lượng|Duration: 60 phút
+            </div>
+        </div>
+        """
+        exams = parse_exam_html(wrapped_html, default_exam_type="Cuối kỳ")
+        self.assertEqual(len(exams), 1)
+        self.assertEqual(exams[0]["subject_name"], "Mạng máy tính")
+        self.assertEqual(exams[0]["exam_date"], "2026-12-12")
+        self.assertEqual(exams[0]["start_time"], "13:30")
+        self.assertEqual(exams[0]["end_time"], "14:30")
+        self.assertEqual(exams[0]["exam_room"], "C202")
+
 
 if __name__ == "__main__":
     unittest.main()

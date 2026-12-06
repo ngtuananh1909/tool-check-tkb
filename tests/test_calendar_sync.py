@@ -577,6 +577,170 @@ class CalendarOnlySyncTests(unittest.TestCase):
         makeup_item = next(i for i in items if "kinh tế chính trị" in i["payload"]["summary"].lower())
         self.assertEqual(makeup_item["payload"].get("colorId"), "7")
 
+    def test_build_sync_items_deduplicates_identical_exam_source_keys(self) -> None:
+        target = dt.date(2026, 10, 15)
+        exam = {
+            "subject_name": "Operating Systems",
+            "exam_date": target.isoformat(),
+            "start_time": "08:00",
+            "end_time": "09:30",
+            "exam_type": "Giữa kỳ",
+            "exam_room": "A101",
+        }
+        items = _build_sync_items_from_sessions([], [exam, dict(exam)], target)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(
+            items[0]["payload"]["extendedProperties"]["private"].get("exam_type"),
+            "Giua ky",
+        )
+
+    def test_replace_deduplicates_same_run_sync_items_before_insert(self) -> None:
+        target = dt.date(2026, 10, 15)
+        items = [
+            {
+                "source_type": SYNC_SOURCE_EXAM,
+                "source_key": "exam:2026-10-15:08:00:09:30:os:giua ky",
+                "source_hash": "hash-1",
+                "payload": {
+                    "summary": "[EXAM] Giua ky - Operating Systems",
+                    "start": {"dateTime": f"{target.isoformat()}T08:00:00+07:00"},
+                    "end": {"dateTime": f"{target.isoformat()}T09:30:00+07:00"},
+                    "extendedProperties": {"private": {"source": calendar_sync.BOT_SOURCE_TAG, "source_type": SYNC_SOURCE_EXAM, "exam_type": "Giua ky"}},
+                },
+            },
+            {
+                "source_type": SYNC_SOURCE_EXAM,
+                "source_key": "exam:2026-10-15:08:00:09:30:os:giua ky",
+                "source_hash": "hash-1",
+                "payload": {
+                    "summary": "[EXAM] Giua ky - Operating Systems",
+                    "start": {"dateTime": f"{target.isoformat()}T08:00:00+07:00"},
+                    "end": {"dateTime": f"{target.isoformat()}T09:30:00+07:00"},
+                    "extendedProperties": {"private": {"source": calendar_sync.BOT_SOURCE_TAG, "source_type": SYNC_SOURCE_EXAM, "exam_type": "Giua ky"}},
+                },
+            },
+        ]
+        service = _Service([])
+        _replace_bot_events_for_range(service, "cal-id", items, None, {SYNC_SOURCE_EXAM})
+        self.assertEqual(len(service._events.inserted), 1)
+        self.assertEqual(service._events.deleted, [])
+
+    def test_duplicate_existing_calendar_events_keeps_matching_and_deletes_extra(self) -> None:
+        start = dt.datetime(2026, 10, 15, 8, 0, tzinfo=dt.timezone(dt.timedelta(hours=7)))
+        dup_old = _event("dup-old", SYNC_SOURCE_EXAM, start, source_key="exam:os", source_hash="old-hash")
+        dup_old["updated"] = "2026-10-01T00:00:00Z"
+        dup_match = _event("dup-match", SYNC_SOURCE_EXAM, start, source_key="exam:os", source_hash="desired-hash")
+        dup_match["updated"] = "2026-09-30T00:00:00Z"
+        other_owner = _event("other-owner", SYNC_SOURCE_EXAM, start, source_key="exam:os", source="someone-else")
+
+        service = _Service([dup_old, dup_match, other_owner])
+        item = {
+            "source_type": SYNC_SOURCE_EXAM,
+            "source_key": "exam:os",
+            "source_hash": "desired-hash",
+            "payload": {
+                "summary": "[EXAM] Giua ky - OS",
+                "start": {"dateTime": start.isoformat()},
+                "end": {"dateTime": (start + dt.timedelta(hours=2)).isoformat()},
+                "extendedProperties": {"private": {"exam_type": "Giua ky"}},
+            },
+        }
+
+        _replace_bot_events_for_range(service, "cal-id", [item], None, {SYNC_SOURCE_EXAM})
+
+        self.assertEqual(service._events.deleted, ["dup-old"])
+        self.assertEqual(service._events.patched, [])
+        self.assertEqual(service._events.inserted, [])
+
+    def test_duplicate_existing_calendar_events_keeps_latest_when_none_match_hash(self) -> None:
+        start = dt.datetime(2026, 10, 15, 8, 0, tzinfo=dt.timezone(dt.timedelta(hours=7)))
+        dup_older = _event("dup-older", SYNC_SOURCE_EXAM, start, source_key="exam:os", source_hash="h1")
+        dup_older["updated"] = "2026-10-01T00:00:00Z"
+        dup_latest = _event("dup-latest", SYNC_SOURCE_EXAM, start, source_key="exam:os", source_hash="h2")
+        dup_latest["updated"] = "2026-10-02T00:00:00Z"
+
+        service = _Service([dup_older, dup_latest])
+        item = {
+            "source_type": SYNC_SOURCE_EXAM,
+            "source_key": "exam:os",
+            "source_hash": "new-hash",
+            "payload": {
+                "summary": "[EXAM] Giua ky - OS",
+                "start": {"dateTime": start.isoformat()},
+                "end": {"dateTime": (start + dt.timedelta(hours=2)).isoformat()},
+                "extendedProperties": {"private": {"exam_type": "Giua ky"}},
+            },
+        }
+
+        _replace_bot_events_for_range(service, "cal-id", [item], None, {SYNC_SOURCE_EXAM})
+
+        self.assertEqual(service._events.deleted, ["dup-older"])
+        self.assertEqual([call["eventId"] for call in service._events.patched], ["dup-latest"])
+
+    def test_exam_scoped_orphan_cleanup_preserves_other_types_and_out_of_window(self) -> None:
+        tz = dt.timezone(dt.timedelta(hours=7))
+        in_window = dt.datetime(2026, 10, 15, 8, 0, tzinfo=tz)
+        out_of_window = dt.datetime(2026, 10, 20, 8, 0, tzinfo=tz)
+
+        current_exam = _event("keep-current", SYNC_SOURCE_EXAM, in_window, source_key="exam:current", source_hash="cur-hash")
+        current_exam["summary"] = "[EXAM] Giua ky - OS"
+        current_exam["extendedProperties"]["private"]["exam_type"] = "Giua ky"
+
+        orphan_same_type = _event("orphan-same", SYNC_SOURCE_EXAM, in_window, source_key="exam:old-midterm")
+        orphan_same_type["summary"] = "[EXAM] Giua ky - Old Split Card"
+
+        orphan_note = _event("orphan-note", SYNC_SOURCE_EXAM, in_window, source_key="exam:note")
+        orphan_note["summary"] = "[EXAM] GHI CHÚ LỊCH THI"
+
+        orphan_empty_type = _event("orphan-empty", SYNC_SOURCE_EXAM, in_window, source_key="exam:empty-type")
+        orphan_empty_type["summary"] = "[EXAM] Broken Row"
+
+        orphan_other_type = _event("keep-final", SYNC_SOURCE_EXAM, in_window, source_key="exam:final")
+        orphan_other_type["summary"] = "[EXAM] Cuoi ky - OS"
+        orphan_other_type["extendedProperties"]["private"]["exam_type"] = "Cuoi ky"
+
+        orphan_out_of_window = _event("keep-outside", SYNC_SOURCE_EXAM, out_of_window, source_key="exam:outside")
+        orphan_out_of_window["summary"] = "[EXAM] Giua ky - Later Exam"
+
+        service = _Service([
+            current_exam,
+            orphan_same_type,
+            orphan_note,
+            orphan_empty_type,
+            orphan_other_type,
+            orphan_out_of_window,
+        ])
+
+        item = {
+            "source_type": SYNC_SOURCE_EXAM,
+            "source_key": "exam:current",
+            "source_hash": "cur-hash",
+            "payload": {
+                "summary": "[EXAM] Giua ky - OS",
+                "start": {"dateTime": in_window.isoformat()},
+                "end": {"dateTime": (in_window + dt.timedelta(hours=2)).isoformat()},
+                "extendedProperties": {"private": {"source": calendar_sync.BOT_SOURCE_TAG, "source_type": SYNC_SOURCE_EXAM, "exam_type": "Giua ky"}},
+            },
+        }
+
+        _replace_bot_events_for_range(service, "cal-id", [item], None, {SYNC_SOURCE_EXAM})
+
+        self.assertEqual(sorted(service._events.deleted), ["orphan-empty", "orphan-note", "orphan-same"])
+        self.assertEqual(service._events.patched, [])
+        self.assertEqual(service._events.inserted, [])
+
+    def test_exam_empty_crawl_skips_deletion(self) -> None:
+        tz = dt.timezone(dt.timedelta(hours=7))
+        exam_dt = dt.datetime(2026, 10, 15, 8, 0, tzinfo=tz)
+        existing = _event("existing-exam", SYNC_SOURCE_EXAM, exam_dt, source_key="exam:1")
+        existing["summary"] = "[EXAM] Giua ky - OS"
+        service = _Service([existing])
+
+        _replace_bot_events_for_range(service, "cal-id", [], None, {SYNC_SOURCE_EXAM})
+
+        self.assertEqual(service._events.deleted, [])
+        self.assertEqual(service._events.list_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
