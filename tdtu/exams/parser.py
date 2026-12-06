@@ -74,20 +74,62 @@ def parse_time_str(text: str) -> str:
     return f"{int(m.group(1)):02d}:{m.group(2)}"
 
 
+_NON_EXAM_HEADER_RE = re.compile(
+    r"^(?:ghi\s*chú|ghi\s*chu|lưu\s*ý|luu\s*y|chú\s*ý|chu\s*y|"
+    r"thông\s*báo|thong\s*bao|hướng\s*dẫn|huong\s*dan|quy\s*định|quy\s*dinh|"
+    r"notes?|notice|legend|warning|important|remark)\b",
+    re.IGNORECASE,
+)
+
+_FIELD_LABEL_RE = re.compile(
+    r"^(?:ngày\s*thi|ngay\s*thi|giờ\s*thi|gio\s*thi|phòng\s*(?:thi)?|phong\s*(?:thi)?|"
+    r"thời\s*lượng|thoi\s*luong|nhóm|nhom|tổ|to|"
+    r"date|time|room|duration|group|sub-?group)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_exam_datetime_markers(text: str) -> bool:
+    """Return True if text contains both an exam date label and an exam time label."""
+    lowered = (text or "").lower()
+    has_date = "ngày thi" in lowered or "ngay thi" in lowered or "date" in lowered
+    has_time = "giờ thi" in lowered or "gio thi" in lowered or "time" in lowered
+    return has_date and has_time
+
+
+def _is_non_exam_note_or_header(subject: str, text: str = "") -> bool:
+    """Return True if subject or leading text is a note, legend, or field label rather than a course title."""
+    subj_clean = re.sub(r"\s+", " ", (subject or "").strip())
+    if not subj_clean or _NON_EXAM_HEADER_RE.match(subj_clean) or _FIELD_LABEL_RE.match(subj_clean):
+        return True
+    if text:
+        first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
+        first_line_clean = re.sub(r"\s+", " ", first_line)
+        if _NON_EXAM_HEADER_RE.match(first_line_clean):
+            return True
+    return False
+
+
 def _is_exam_card_header(node: Any) -> bool:
     """An exam card starts with a direct child element that holds the subject <p>."""
     if not isinstance(node, Tag):
         return False
-    return node.name == "p" or node.find("p") is not None
+    if not (node.name == "p" or node.find("p") is not None):
+        return False
+    node_text = re.sub(r"\s+", " ", node.get_text(" ", strip=True))
+    if _FIELD_LABEL_RE.match(node_text) or _NON_EXAM_HEADER_RE.match(node_text):
+        return False
+    return True
 
 
 def split_exam_cell_cards(cell: Any) -> list[Any]:
     """
-    Split a calendar grid cell into one fragment per exam card.
+    Split a calendar grid cell into one fragment per genuine exam card.
 
     The portal renders every exam on the same weekday inside a single <td>,
     each card starting with a coloured <span> that wraps the subject <p>.
-    Cells with fewer than two card headers are returned unchanged.
+    A new card only starts once the current group already has date/time markers,
+    so a single exam card with multiple <p> tags is never split apart.
     """
     if not isinstance(cell, Tag):
         return [cell]
@@ -101,17 +143,35 @@ def split_exam_cell_cards(cell: Any) -> list[Any]:
     for child in children:
         if _is_exam_card_header(child):
             if seen_header:
-                groups.append([])
+                current_text = "".join(
+                    n.get_text("\n") if isinstance(n, Tag) else str(n) for n in groups[-1]
+                )
+                if _has_exam_datetime_markers(current_text):
+                    groups.append([])
             seen_header = True
         groups[-1].append(child)
 
-    cards: list[Any] = []
+    # Merge any trailing fragment that lacks its own date/time markers back into the previous card.
+    merged_groups: list[list[Any]] = []
     for group in groups:
+        group_text = "".join(
+            n.get_text("\n") if isinstance(n, Tag) else str(n) for n in group
+        )
+        if merged_groups and not _has_exam_datetime_markers(group_text):
+            merged_groups[-1].extend(group)
+        else:
+            merged_groups.append(group)
+
+    if len(merged_groups) < 2:
+        return [cell]
+
+    cards: list[Any] = []
+    for group in merged_groups:
         markup = "".join(str(node) for node in group)
         fragment = BeautifulSoup(f"<{cell.name}>{markup}</{cell.name}>", "html.parser").find(cell.name)
         if fragment is not None:
             cards.append(fragment)
-    return cards
+    return cards or [cell]
 
 
 def parse_exam_cell(
@@ -152,7 +212,7 @@ def parse_exam_cell(
             subject = lines[0].split("|")[0].strip()
 
     subject = subject.split("|")[0].strip()
-    if not subject:
+    if _is_non_exam_note_or_header(subject, text):
         return None
 
     # 2. Exam date: scan across entire cell text to handle multi-line/tag-separated date
@@ -211,6 +271,9 @@ def parse_exam_cell(
     if subgrp:
         notes_parts.append(f"Tổ: {subgrp}")
 
+    if not start_t and not room and not code:
+        return None
+
     return {
         "subject_name": subject,
         "exam_date": date_iso,
@@ -265,6 +328,8 @@ def parse_exam_html(
                 continue
             if any(k in row_text for k in ("không có lịch", "chưa có lịch", "no data", "không tìm thấy")):
                 continue
+            if _NON_EXAM_HEADER_RE.match(row_text.strip()):
+                continue
             table_data_rows += 1
 
         if table_data_rows > 0:
@@ -298,6 +363,8 @@ def parse_exam_html(
                     continue
                 tds = [td.get_text().strip() for td in tr.find_all("td")]
                 subject = tds[idx_subject] if idx_subject >= 0 and idx_subject < len(tds) else ""
+                if _is_non_exam_note_or_header(subject):
+                    continue
                 if not subject:
                     continue
 
@@ -351,11 +418,18 @@ def parse_exam_html(
 
     # 2. Standalone grid cell blocks fallback (when no tab_arg is specified)
     if tab_arg is None and not rows:
-        cells = soup.find_all(["td", "div"])
-        for cell in cells:
-            exam_record = parse_exam_cell(cell, default_exam_type=default_exam_type, semester_hint=semester_hint)
-            if exam_record:
-                rows.append(exam_record)
+        for cell in soup.find_all(["td", "div"]):
+            if cell.find("table") is not None:
+                continue
+            if any(
+                _has_exam_datetime_markers(desc.get_text("\n"))
+                for desc in cell.find_all(["td", "div"])
+            ):
+                continue
+            for card in split_exam_cell_cards(cell):
+                exam_record = parse_exam_cell(card, default_exam_type=default_exam_type, semester_hint=semester_hint)
+                if exam_record:
+                    rows.append(exam_record)
 
     return deduplicate_exam_rows(rows)
 
