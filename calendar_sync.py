@@ -832,14 +832,16 @@ def _build_sync_items_from_sessions(
                 "payload": payload,
             }
         )
-        payload["extendedProperties"] = {
-            "private": {
-                "source": BOT_SOURCE_TAG,
-                "source_type": SYNC_SOURCE_EXAM,
-                "source_key": source_key,
-                "source_hash": source_hash,
-            }
+        exam_private_props = {
+            "source": BOT_SOURCE_TAG,
+            "source_type": SYNC_SOURCE_EXAM,
+            "source_key": source_key,
+            "source_hash": source_hash,
         }
+        exam_type_label = _exam_calendar_type_label(exam_type)
+        if exam_type_label:
+            exam_private_props["exam_type"] = exam_type_label
+        payload["extendedProperties"] = {"private": exam_private_props}
         items.append(
             {
                 "source_type": SYNC_SOURCE_EXAM,
@@ -850,7 +852,7 @@ def _build_sync_items_from_sessions(
         )
 
     items.extend(_build_deadline_sync_items(deadlines or [], timezone))
-    return items
+    return _deduplicate_sync_items(items)
 
 
 def _build_deadline_sync_items(deadlines: list[dict], timezone: str) -> list[dict]:
@@ -938,6 +940,109 @@ def _parse_calendar_event_start(event: dict) -> dt.datetime | None:
     return None
 
 
+def _deduplicate_sync_items(sync_items: list[dict]) -> list[dict]:
+    """Keep at most one sync item per non-empty source_key, preserving order."""
+    deduped: list[dict] = []
+    seen_keys: set[str] = set()
+    for item in sync_items:
+        source_key = str(item.get("source_key") or "").strip()
+        if source_key:
+            if source_key in seen_keys:
+                continue
+            seen_keys.add(source_key)
+        deduped.append(item)
+    return deduped
+
+
+def _select_keeper_and_duplicates(
+    events: list[dict],
+    desired_hash: str = "",
+) -> tuple[dict, list[dict]]:
+    """Pick the best existing event to keep and return extra duplicates to delete."""
+    if len(events) == 1:
+        return events[0], []
+
+    def sort_key(idx_event: tuple[int, dict]) -> tuple[bool, str, str, int]:
+        idx, event = idx_event
+        matches_hash = bool(desired_hash and _event_source_hash(event) == desired_hash)
+        updated = str(event.get("updated") or "").strip()
+        created = str(event.get("created") or "").strip()
+        return (matches_hash, updated, created, idx)
+
+    best_idx, keeper = max(enumerate(events), key=sort_key)
+    duplicates = [event for idx, event in enumerate(events) if idx != best_idx]
+    return keeper, duplicates
+
+
+def _normalize_exam_type(value: object) -> str:
+    return _exam_calendar_type_label(value).strip().lower()
+
+
+def _extract_event_exam_type(event: dict, known_types: set[str] | None = None) -> str:
+    props = ((event.get("extendedProperties") or {}).get("private") or {})
+    prop_type = _normalize_exam_type(props.get("exam_type"))
+    if prop_type:
+        return prop_type
+
+    description = str(event.get("description") or "")
+    for line in description.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("loai thi:"):
+            raw_label = stripped.split(":", 1)[1].split(".", 1)[0].strip()
+            normalized = _normalize_exam_type(raw_label)
+            if normalized:
+                return normalized
+
+    summary = str(event.get("summary") or "").strip()
+    if summary.upper().startswith("[EXAM]"):
+        rest = summary[6:].strip()
+        if " - " in rest:
+            prefix = rest.split(" - ", 1)[0].strip()
+            normalized_prefix = _normalize_exam_type(prefix)
+            if normalized_prefix in {"giua ky", "cuoi ky"} or (
+                known_types and normalized_prefix in known_types
+            ):
+                return normalized_prefix
+
+    source_key = _event_source_key(event)
+    if source_key.startswith(f"{SYNC_SOURCE_EXAM}:"):
+        parts = source_key.split(":")
+        # Non-ID exam keys have format exam:YYYY-MM-DD:HH:MM:HH:MM:subject:exam_type
+        if len(parts) >= 8:
+            tail = _normalize_exam_type(parts[-1])
+            if tail:
+                return tail
+    return ""
+
+
+def _should_delete_orphaned_exam(event: dict, current_exam_types: set[str]) -> bool:
+    summary_lower = str(event.get("summary") or "").strip().lower()
+    if "ghi chú" in summary_lower or "ghi chu" in summary_lower:
+        return True
+
+    event_exam_type = _extract_event_exam_type(event, known_types=current_exam_types)
+    if not event_exam_type:
+        return bool(current_exam_types)
+    return event_exam_type in current_exam_types
+
+
+def _compute_exam_sync_window(exam_items: list[dict]) -> tuple[dt.datetime, dt.datetime] | None:
+    exam_starts = [
+        dt_obj
+        for item in exam_items
+        if (dt_obj := _parse_calendar_event_start(item.get("payload") or {})) is not None
+    ]
+    if not exam_starts:
+        return None
+    tz = exam_starts[0].tzinfo
+    min_date = min(dt_obj.date() for dt_obj in exam_starts)
+    max_date = max(dt_obj.date() for dt_obj in exam_starts)
+    return (
+        dt.datetime.combine(min_date, dt.time.min, tzinfo=tz),
+        dt.datetime.combine(max_date + dt.timedelta(days=1), dt.time.min, tzinfo=tz),
+    )
+
+
 def _replace_bot_events_for_range(
     service: Resource,
     calendar_id: str,
@@ -953,15 +1058,58 @@ def _replace_bot_events_for_range(
     ``managed_source_types`` are eligible for deletion. This guarantees that
     one sync entry (e.g. the crawler sync) never purges events owned by
     another entry (e.g. appointments created by Telegram ``/add``).
-    Exams are updated by exact source key and are not deleted without an
-    authoritative exam window.
+    Exams are reconciled within the crawled exam date window (when non-empty)
+    and scoped to the crawled exam types.
     """
     managed = frozenset(managed_source_types)
     if SYNC_SOURCE_CLASS_SESSION in managed:
         _validate_authoritative_window("schedule_window", [], schedule_window)
 
+    sync_items = _deduplicate_sync_items(sync_items)
+    desired_hash_by_key = {
+        item["source_key"]: str(item.get("source_hash") or "").strip()
+        for item in sync_items
+        if item.get("source_key")
+    }
+
     existing_by_key: dict[str, dict] = {}
     legacy_events: list[dict] = []
+    duplicate_deleted = 0
+
+    def _register_candidates(
+        grouped_events: dict[str, list[dict]],
+        *,
+        source_type: str,
+        window: tuple[dt.datetime, dt.datetime] | None = None,
+    ) -> int:
+        nonlocal duplicate_deleted
+        registered = 0
+        for source_key, events in grouped_events.items():
+            matched: list[dict] = []
+            for event in events:
+                if _event_source_type(event) != source_type:
+                    continue
+                if window is not None:
+                    event_start = _parse_calendar_event_start(event)
+                    if event_start is None or not (window[0] <= event_start < window[1]):
+                        continue
+                matched.append(event)
+            if not matched:
+                continue
+            keeper, duplicates = _select_keeper_and_duplicates(
+                matched,
+                desired_hash=desired_hash_by_key.get(source_key, ""),
+            )
+            existing_by_key[source_key] = keeper
+            registered += 1
+            keeper_id = str(keeper.get("id") or "").strip()
+            for dup in duplicates:
+                dup_id = str(dup.get("id") or "").strip()
+                if dup_id and dup_id != keeper_id:
+                    _safe_delete_calendar_event(service, calendar_id, dup_id)
+                    duplicate_deleted += 1
+        return registered
+
     for source_type, window in (
         (SYNC_SOURCE_CLASS_SESSION, schedule_window),
         (SYNC_SOURCE_DEADLINE, deadline_window),
@@ -970,24 +1118,33 @@ def _replace_bot_events_for_range(
             continue
         source_events, source_legacy = _list_bot_events(service, calendar_id, window=window)
         legacy_events.extend(source_legacy)
-        in_window_count = 0
-        for source_key, event in source_events.items():
-            event_start = _parse_calendar_event_start(event)
-            if _event_source_type(event) == source_type and event_start is not None and window[0] <= event_start < window[1]:
-                existing_by_key[source_key] = event
-                in_window_count += 1
+        in_window_count = _register_candidates(source_events, source_type=source_type, window=window)
         logger.info(
             "%s reconciliation queried %d existing event(s) inside authoritative window.",
             source_type, in_window_count,
         )
 
-    if SYNC_SOURCE_EXAM in managed:
-        for source_key in {item["source_key"] for item in sync_items if item["source_type"] == SYNC_SOURCE_EXAM}:
+    exam_items = [item for item in sync_items if item.get("source_type") == SYNC_SOURCE_EXAM]
+    exam_window = _compute_exam_sync_window(exam_items) if (SYNC_SOURCE_EXAM in managed and exam_items) else None
+    current_exam_types = {
+        exam_type
+        for item in exam_items
+        if (exam_type := _extract_event_exam_type(item.get("payload") or {}))
+    }
+
+    if SYNC_SOURCE_EXAM in managed and exam_items:
+        if exam_window is not None:
+            source_events, source_legacy = _list_bot_events(service, calendar_id, window=exam_window)
+            legacy_events.extend(source_legacy)
+            _register_candidates(source_events, source_type=SYNC_SOURCE_EXAM, window=exam_window)
+
+        for source_key in {item["source_key"] for item in exam_items if item["source_key"] not in existing_by_key}:
             source_events, source_legacy = _list_bot_events(service, calendar_id, source_key=source_key)
             legacy_events.extend(source_legacy)
-            event = source_events.get(source_key)
-            if event is not None and _event_source_type(event) == SYNC_SOURCE_EXAM:
-                existing_by_key[source_key] = event
+            _register_candidates(source_events, source_type=SYNC_SOURCE_EXAM)
+
+    if duplicate_deleted:
+        logger.info("Deleted %d duplicate bot event(s) sharing an existing source_key.", duplicate_deleted)
 
     current_keys = {item["source_key"] for item in sync_items}
 
@@ -998,6 +1155,8 @@ def _replace_bot_events_for_range(
     for item in sync_items:
         existing = existing_by_key.get(item["source_key"])
         synced_event = _sync_calendar_item(service, calendar_id, item, existing)
+        if synced_event and synced_event.get("id"):
+            existing_by_key[item["source_key"]] = synced_event
         fallback_event_id = existing.get("id") if existing else ""
         fallback_event_link = existing.get("htmlLink") if existing else ""
         synced_event_id = str(synced_event.get("id") or fallback_event_id or "").strip() or None
@@ -1025,7 +1184,11 @@ def _replace_bot_events_for_range(
             len(legacy_events),
         )
 
-    deleted_by_source = {SYNC_SOURCE_CLASS_SESSION: 0, SYNC_SOURCE_DEADLINE: 0}
+    deleted_by_source = {
+        SYNC_SOURCE_CLASS_SESSION: 0,
+        SYNC_SOURCE_DEADLINE: 0,
+        SYNC_SOURCE_EXAM: 0,
+    }
     for source_key, event in existing_by_key.items():
         if source_key in current_keys:
             continue
@@ -1033,12 +1196,18 @@ def _replace_bot_events_for_range(
         if event_source_type not in managed:
             continue
         if event_source_type == SYNC_SOURCE_EXAM:
-            continue
-
-        window = schedule_window if event_source_type == SYNC_SOURCE_CLASS_SESSION else deadline_window
-        event_start_dt = _parse_calendar_event_start(event)
-        if window is None or event_start_dt is None or not (window[0] <= event_start_dt < window[1]):
-            continue
+            if not exam_items or exam_window is None:
+                continue
+            event_start_dt = _parse_calendar_event_start(event)
+            if event_start_dt is None or not (exam_window[0] <= event_start_dt < exam_window[1]):
+                continue
+            if not _should_delete_orphaned_exam(event, current_exam_types):
+                continue
+        else:
+            window = schedule_window if event_source_type == SYNC_SOURCE_CLASS_SESSION else deadline_window
+            event_start_dt = _parse_calendar_event_start(event)
+            if window is None or event_start_dt is None or not (window[0] <= event_start_dt < window[1]):
+                continue
 
         event_id = str(event.get("id") or "").strip()
         if event_id:
@@ -1083,10 +1252,10 @@ def _list_bot_events(
     *,
     window: tuple[dt.datetime, dt.datetime] | None = None,
     source_key: str | None = None,
-) -> tuple[dict[str, dict], list[dict]]:
+) -> tuple[dict[str, list[dict]], list[dict]]:
     if (window is None) == (source_key is None):
         raise ValueError("Calendar event listing requires exactly one window or source_key")
-    existing_by_key: dict[str, dict] = {}
+    events_by_key: dict[str, list[dict]] = {}
     legacy_events: list[dict] = []
     page_token: str | None = None
     list_kwargs = {
@@ -1116,7 +1285,7 @@ def _list_bot_events(
                 continue
             event_source_key = _event_source_key(event)
             if event_source_key:
-                existing_by_key[event_source_key] = event
+                events_by_key.setdefault(event_source_key, []).append(event)
             else:
                 legacy_events.append(event)
 
@@ -1124,7 +1293,7 @@ def _list_bot_events(
         if not page_token:
             break
 
-    return existing_by_key, legacy_events
+    return events_by_key, legacy_events
 
 
 def _sync_calendar_item(
