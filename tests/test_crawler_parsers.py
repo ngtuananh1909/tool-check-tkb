@@ -445,19 +445,31 @@ class CrawlerParserTests(unittest.TestCase):
                 events.append(("wait", selector, state, timeout))
 
         with (
-            patch("crawler._select_semester_if_available", side_effect=lambda page: events.append("semester") or True),
+            patch(
+                "crawler._select_semester_if_available",
+                side_effect=lambda page: events.append("semester") or True,
+            ) as select_semester,
             patch("crawler._switch_to_week_view_if_available", side_effect=lambda page: events.append("week") or True),
+            patch.dict("os.environ", {"TARGET_SEMESTER": ""}),
         ):
             _configure_schedule_filters(FakePage())
+            select_semester.assert_not_called()
 
         self.assertEqual(
             events,
             [
-                "semester",
                 "week",
                 ("wait", "#ThoiKhoaBieu1_tbTKBTheoTuan", "visible", 30_000),
             ],
         )
+
+        with (
+            patch("crawler._select_semester_if_available") as select_semester,
+            patch("crawler._switch_to_week_view_if_available"),
+            patch.dict("os.environ", {"TARGET_SEMESTER": "HK1/2026-2027"}),
+        ):
+            _configure_schedule_filters(FakePage())
+            select_semester.assert_called_once()
 
     def test_parse_real_weekly_grid_uses_week_range_year_and_cleans_room(self) -> None:
         self.page.set_content(
