@@ -1681,8 +1681,9 @@ def _goto_next_week(page) -> bool:
 
 
 def _configure_schedule_filters(page) -> None:
-    """Select semester, select weekly view, then wait for its grid."""
-    _select_semester_if_available(page)
+    """Keep the portal's semester selection unless explicitly overridden."""
+    if (os.environ.get("TARGET_SEMESTER") or "").strip():
+        _select_semester_if_available(page)
     _switch_to_week_view_if_available(page)
     try:
         page.wait_for_selector(
@@ -1763,7 +1764,8 @@ def _get_current_semester_playwright(sid: str, pwd: str) -> str:
             page.wait_for_load_state("domcontentloaded", timeout=30_000)
 
             page.goto(SCHEDULE_URL_BASE, wait_until="domcontentloaded", timeout=60_000)
-            _select_semester_if_available(page)
+            if (os.environ.get("TARGET_SEMESTER") or "").strip():
+                _select_semester_if_available(page)
             return _get_selected_semester_text(page)
         except Exception:
             return "unknown"
