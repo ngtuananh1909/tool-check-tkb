@@ -256,6 +256,155 @@ class RunHourlySyncTests(unittest.TestCase):
         mock_pw_exam.assert_not_called()
         mock_sync.assert_not_called()
 
+    @patch.dict(
+        os.environ,
+        {
+            "STUDENT_ID": "TEST_STUDENT_001",
+            "PASSWORD": "TEST_PASSWORD_NOT_A_SECRET",
+            "TARGET_SEMESTER": "  HK2/2026-2027  ",
+        },
+    )
+    @patch("crawler._fetch_schedule_playwright", return_value=[{"subject_name": "Fallback Class"}])
+    @patch("tdtu.fetch_portal_snapshot")
+    @patch.object(calendar_sync, "sync_crawled_data_to_google_calendar", return_value=("", True))
+    @patch("elearning.PlaywrightElearningCrawler")
+    @patch.object(run_hour, "_load_dotenv")
+    def test_target_semester_override_passed_to_snapshot_and_disables_expected_week_start(
+        self,
+        mock_dotenv: MagicMock,
+        mock_crawler_cls: MagicMock,
+        mock_sync: MagicMock,
+        mock_snapshot: MagicMock,
+        mock_pw_sched: MagicMock,
+    ) -> None:
+        mock_crawler_cls.return_value.crawl_deadlines.return_value = MOCK_CRAWL_RESULT
+        mock_snapshot.return_value = PortalSnapshot(
+            semester=FetchResult(success=True, data="HK2/2026-2027"),
+            schedule=FetchResult(success=False, data=None, error="Fallback"),
+            exams=FetchResult(success=True, data=[]),
+        )
+
+        with patch("time_utils.local_today", return_value=dt.date(2026, 9, 28)):
+            run_hour.run_hourly_sync()
+
+        self.assertEqual(mock_snapshot.call_args.kwargs["selected_semester"], "HK2/2026-2027")
+        self.assertIsNone(mock_snapshot.call_args.kwargs["expected_week_start"])
+        self.assertIsNone(mock_pw_sched.call_args.kwargs["expected_week_start"])
+
+    @patch.dict(
+        os.environ,
+        {
+            "STUDENT_ID": "TEST_STUDENT_001",
+            "PASSWORD": "TEST_PASSWORD_NOT_A_SECRET",
+            "TARGET_SEMESTER": "   ",
+        },
+    )
+    @patch("tdtu.fetch_portal_snapshot")
+    @patch.object(calendar_sync, "sync_crawled_data_to_google_calendar", return_value=("", True))
+    @patch("elearning.PlaywrightElearningCrawler")
+    @patch.object(run_hour, "_load_dotenv")
+    def test_empty_target_semester_passes_none_and_keeps_expected_week_start(
+        self,
+        mock_dotenv: MagicMock,
+        mock_crawler_cls: MagicMock,
+        mock_sync: MagicMock,
+        mock_snapshot: MagicMock,
+    ) -> None:
+        mock_crawler_cls.return_value.crawl_deadlines.return_value = MOCK_CRAWL_RESULT
+        mock_snapshot.return_value = PortalSnapshot(
+            semester=FetchResult(success=True, data="HK1/2026-2027"),
+            schedule=FetchResult(success=True, data=[]),
+            exams=FetchResult(success=True, data=[]),
+        )
+
+        with patch("time_utils.local_today", return_value=dt.date(2026, 9, 28)):
+            run_hour.run_hourly_sync()
+
+        self.assertIsNone(mock_snapshot.call_args.kwargs["selected_semester"])
+        self.assertEqual(mock_snapshot.call_args.kwargs["expected_week_start"], dt.date(2026, 9, 28))
+
+    @patch.dict(
+        os.environ,
+        {
+            "STUDENT_ID": "TEST_STUDENT_001",
+            "PASSWORD": "TEST_PASSWORD_NOT_A_SECRET",
+            "TARGET_SEMESTER": "HK2/2026-2027",
+            "CRAWLER_WEEKS_AHEAD": "2",
+        },
+    )
+    @patch("tdtu.fetch_portal_snapshot")
+    @patch.object(calendar_sync, "sync_crawled_data_to_google_calendar", return_value=("", True))
+    @patch("elearning.PlaywrightElearningCrawler")
+    @patch.object(run_hour, "_load_dotenv")
+    def test_schedule_window_adjusted_when_crawled_sessions_outside_today_window(
+        self,
+        mock_dotenv: MagicMock,
+        mock_crawler_cls: MagicMock,
+        mock_sync: MagicMock,
+        mock_snapshot: MagicMock,
+    ) -> None:
+        mock_crawler_cls.return_value.crawl_deadlines.return_value = MOCK_CRAWL_RESULT
+        mock_snapshot.return_value = PortalSnapshot(
+            semester=FetchResult(success=True, data="HK2/2026-2027"),
+            schedule=FetchResult(
+                success=True,
+                data=[
+                    {"subject_name": "CSDL", "session_date": "2027-01-19"},
+                    {"subject_name": "HDH", "session_date": "2027-02-02"},
+                ],
+            ),
+            exams=FetchResult(success=True, data=[]),
+        )
+
+        with patch("time_utils.local_today", return_value=dt.date(2026, 9, 28)):
+            run_hour.run_hourly_sync()
+
+        self.assertEqual(
+            mock_sync.call_args.kwargs["schedule_window"],
+            (
+                dt.datetime(2027, 1, 18, tzinfo=TZ),
+                dt.datetime(2027, 2, 8, tzinfo=TZ),
+            ),
+        )
+
+    @patch.dict(
+        os.environ,
+        {
+            "STUDENT_ID": "TEST_STUDENT_001",
+            "PASSWORD": "TEST_PASSWORD_NOT_A_SECRET",
+            "TARGET_SEMESTER": "HK2/2026-2027",
+            "CRAWLER_WEEKS_AHEAD": "2",
+        },
+    )
+    @patch("tdtu.fetch_portal_snapshot")
+    @patch.object(calendar_sync, "sync_crawled_data_to_google_calendar", return_value=("", True))
+    @patch("elearning.PlaywrightElearningCrawler")
+    @patch.object(run_hour, "_load_dotenv")
+    def test_schedule_window_unchanged_when_schedule_empty_with_target_semester(
+        self,
+        mock_dotenv: MagicMock,
+        mock_crawler_cls: MagicMock,
+        mock_sync: MagicMock,
+        mock_snapshot: MagicMock,
+    ) -> None:
+        mock_crawler_cls.return_value.crawl_deadlines.return_value = MOCK_CRAWL_RESULT
+        mock_snapshot.return_value = PortalSnapshot(
+            semester=FetchResult(success=True, data="HK2/2026-2027"),
+            schedule=FetchResult(success=True, data=[]),
+            exams=FetchResult(success=True, data=[]),
+        )
+
+        with patch("time_utils.local_today", return_value=dt.date(2026, 9, 28)):
+            run_hour.run_hourly_sync()
+
+        self.assertEqual(
+            mock_sync.call_args.kwargs["schedule_window"],
+            (
+                dt.datetime(2026, 9, 28, tzinfo=TZ),
+                dt.datetime(2026, 10, 19, tzinfo=TZ),
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

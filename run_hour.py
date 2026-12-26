@@ -98,6 +98,51 @@ def _log_step_elapsed(
     )
 
 
+def _adjust_schedule_window_for_crawled_sessions(
+    schedule: list[dict] | None,
+    schedule_window: tuple[dt.datetime, dt.datetime],
+    weeks_ahead: int,
+    timezone: dt.tzinfo | None,
+) -> tuple[dt.datetime, dt.datetime]:
+    """Recompute schedule_window from crawled session_date bounds when sessions fall outside today's window."""
+    if not schedule:
+        return schedule_window
+
+    dates: list[dt.date] = []
+    for row in schedule:
+        raw_date = row.get("session_date")
+        if isinstance(raw_date, str) and raw_date.strip():
+            try:
+                dates.append(dt.date.fromisoformat(raw_date.strip()))
+            except ValueError:
+                continue
+
+    if not dates:
+        return schedule_window
+
+    win_start_date = schedule_window[0].date()
+    win_end_date = schedule_window[1].date()
+    if all(win_start_date <= d < win_end_date for d in dates):
+        return schedule_window
+
+    earliest_monday = min(dates) - dt.timedelta(days=min(dates).weekday())
+    latest_monday = max(dates) - dt.timedelta(days=max(dates).weekday())
+    new_end = max(
+        latest_monday + dt.timedelta(weeks=1),
+        earliest_monday + dt.timedelta(weeks=weeks_ahead + 1),
+    )
+    adjusted = (
+        dt.datetime.combine(earliest_monday, dt.time.min, tzinfo=timezone),
+        dt.datetime.combine(new_end, dt.time.min, tzinfo=timezone),
+    )
+    logger.info(
+        "Adjusted schedule reconciliation window for crawled sessions: %s -> %s",
+        adjusted[0].isoformat(),
+        adjusted[1].isoformat(),
+    )
+    return adjusted
+
+
 def run_hourly_sync() -> None:
     """Execute the crawler and synchronize successful results to Calendar."""
     _load_dotenv()
@@ -118,6 +163,7 @@ def run_hourly_sync() -> None:
 
     try:
         from tdtu import fetch_portal_snapshot
+        from tdtu.semester import resolve_target_semester
 
         weeks_ahead = _resolve_crawler_weeks_ahead()
         today = time_utils.local_today()
@@ -155,11 +201,17 @@ def run_hourly_sync() -> None:
         # Attempt shared single-login HTTP snapshot
         # ---------------------------------------------------------------
 
+        target_sem = resolve_target_semester()
+        if target_sem:
+            logger.info("TARGET_SEMESTER override active: %s", target_sem)
+        expected_week_start = None if target_sem else week_start_date
+
         snapshot = fetch_portal_snapshot(
             student_id,
             password,
             weeks_ahead=1 + weeks_ahead,
-            expected_week_start=week_start_date,
+            selected_semester=target_sem,
+            expected_week_start=expected_week_start,
         )
 
         # ---------------------------------------------------------------
@@ -235,7 +287,7 @@ def run_hourly_sync() -> None:
                     student_id,
                     password,
                     weeks_ahead=weeks_ahead,
-                    expected_week_start=week_start_date,
+                    expected_week_start=expected_week_start,
                 )
 
                 logger.info(
@@ -423,6 +475,13 @@ def run_hourly_sync() -> None:
     try:
         from calendar_sync import (
             sync_crawled_data_to_google_calendar,
+        )
+
+        schedule_window = _adjust_schedule_window_for_crawled_sessions(
+            schedule,
+            schedule_window,
+            weeks_ahead,
+            timezone,
         )
 
         if schedule is not None:

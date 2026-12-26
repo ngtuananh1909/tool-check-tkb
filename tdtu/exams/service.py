@@ -14,6 +14,7 @@ from tdtu.exams.parser import (
     validate_exam_tab_structure,
 )
 from tdtu.exceptions import TDTUProtocolError
+from tdtu.semester import resolve_target_semester
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +55,7 @@ def fetch_exam_schedule_http(
     page = client.open_exam_page()
 
     # 1. Semester selection if requested
-    target_sem = selected_semester or os.environ.get("TARGET_SEMESTER")
+    target_sem = resolve_target_semester(selected_semester)
     active_sem = ""
     from bs4 import BeautifulSoup
 

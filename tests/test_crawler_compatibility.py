@@ -182,6 +182,44 @@ class TestCrawlerCompatibility(unittest.TestCase):
             self.assertNotIn("Secret Subject Name 101", info_logs)
             self.assertIn("Parsed 1 entries from weekly grid table.", info_logs)
 
+    @patch.dict("os.environ", {"TARGET_SEMESTER": "  HK2/2026-2027  "})
+    @patch("crawler.fetch_schedule_http", return_value=[{"subject_name": "Physics"}])
+    @patch("crawler.TDTUClient")
+    def test_fetch_schedule_passes_target_semester_to_http(self, mock_client, mock_http):
+        res = fetch_schedule("TEST_STUDENT_001", "TEST_PASSWORD_NOT_A_SECRET", weeks_ahead=1)
+        self.assertEqual(res, [{"subject_name": "Physics"}])
+        self.assertEqual(mock_http.call_args.kwargs["selected_semester"], "HK2/2026-2027")
+        self.assertEqual(mock_http.call_args.kwargs["max_weeks"], 2)
+
+    @patch.dict("os.environ", {"TARGET_SEMESTER": "  HK2/2026-2027  "})
+    @patch("crawler.fetch_exam_schedule_http", return_value=[{"subject_name": "Math Exam"}])
+    @patch("crawler.TDTUClient")
+    def test_fetch_exam_schedule_passes_target_semester_to_http(self, mock_client, mock_http):
+        res = fetch_exam_schedule("TEST_STUDENT_001", "TEST_PASSWORD_NOT_A_SECRET")
+        self.assertEqual(res, [{"subject_name": "Math Exam"}])
+        self.assertEqual(mock_http.call_args.kwargs["selected_semester"], "HK2/2026-2027")
+
+    @patch.dict("os.environ", {"TARGET_SEMESTER": ""})
+    @patch("crawler.fetch_exam_schedule_http", return_value=[])
+    @patch("crawler.fetch_schedule_http", return_value=[])
+    @patch("crawler.TDTUClient")
+    def test_empty_target_semester_passes_none_to_http(self, mock_client, mock_sched_http, mock_exam_http):
+        fetch_schedule("TEST_STUDENT_001", "TEST_PASSWORD_NOT_A_SECRET")
+        fetch_exam_schedule("TEST_STUDENT_001", "TEST_PASSWORD_NOT_A_SECRET")
+        self.assertIsNone(mock_sched_http.call_args.kwargs["selected_semester"])
+        self.assertIsNone(mock_exam_http.call_args.kwargs["selected_semester"])
+
+    def test_pick_target_semester_raises_when_explicit_target_missing(self):
+        from crawler import _pick_target_semester
+
+        with self.assertRaises(RuntimeError) as cm:
+            _pick_target_semester(
+                [("10", "HK1/2026-2027")],
+                preferred_semester="hk9/2099-2100",
+                current_value="10",
+            )
+        self.assertIn("hk9/2099-2100", str(cm.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
