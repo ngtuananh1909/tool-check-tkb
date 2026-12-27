@@ -459,6 +459,17 @@ class TestServicesOrchestration(unittest.TestCase):
             [o["value"] for o in find_next_semester_options(hk3_options, hk3_options[2], today=dt.date(2026, 12, 20))],
             [],
         )
+        # Audit semesters ("HK dự thính") must never match regular HK1/HK2
+        duthinh_options = [
+            {"value": "139", "text": "HK dự thính 1/2026-2027"},
+            {"value": "140", "text": "HK dự thính 2/2026-2027"},
+            {"value": "136", "text": "HK1/2026-2027"},
+            {"value": "137", "text": "HK2/2026-2027"},
+        ]
+        self.assertEqual(
+            [o["value"] for o in find_next_semester_options(duthinh_options, duthinh_options[2])],
+            ["137"],
+        )
 
 
 if __name__ == "__main__":
