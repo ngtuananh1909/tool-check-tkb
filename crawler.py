@@ -30,6 +30,7 @@ from tdtu import (
     fetch_schedule_http,
     get_current_semester_http,
 )
+from tdtu.semester import resolve_target_semester
 from tdtu.exams.parser import parse_exam_html, validate_exam_tab_structure
 from tdtu.exceptions import TDTUParsingError
 from tdtu.schedule.parser import parse_week_start
@@ -309,10 +310,16 @@ def fetch_schedule(
 
     http_required = os.environ.get("TDTU_HTTP_REQUIRED", "").lower() in ("true", "1", "yes")
 
+    target_sem = resolve_target_semester()
+
     # --- PRIMARY: Authenticated HTTP Crawler ---
     try:
         with TDTUClient(sid, pwd) as client:
-            http_schedule = fetch_schedule_http(client, max_weeks=total_weeks)
+            http_schedule = fetch_schedule_http(
+                client,
+                selected_semester=target_sem,
+                max_weeks=total_weeks,
+            )
             logger.info("[crawler] HTTP fetch_schedule succeeded with %d rows", len(http_schedule))
             return http_schedule
     except Exception as exc:
@@ -598,10 +605,12 @@ def fetch_exam_schedule(
     exams: list[dict] = []
     http_required = os.environ.get("TDTU_HTTP_REQUIRED", "").lower() in ("true", "1", "yes")
 
+    target_sem = resolve_target_semester()
+
     # --- PRIMARY: Authenticated HTTP Exam Crawler ---
     try:
         with TDTUClient(sid, pwd) as client:
-            http_exams = fetch_exam_schedule_http(client)
+            http_exams = fetch_exam_schedule_http(client, selected_semester=target_sem)
             logger.info("[crawler] HTTP fetch_exam_schedule succeeded with %d rows", len(http_exams))
             return http_exams
     except Exception as exc:
@@ -1802,7 +1811,7 @@ def _get_selected_semester_text(page) -> str:
 
 def _select_semester_if_available(page) -> bool:
     """Select a likely semester option from any visible dropdown, if present."""
-    preferred_semester = (os.environ.get("TARGET_SEMESTER") or "").strip().lower()
+    preferred_semester = (resolve_target_semester() or "").lower()
 
     for select in page.locator("select").all():
         try:
@@ -1854,6 +1863,8 @@ def _select_semester_if_available(page) -> bool:
             page.wait_for_load_state("domcontentloaded", timeout=30_000)
             logger.info("Selected semester option: %s", target_text)
             return True
+        except RuntimeError:
+            raise
         except Exception as exc:
             logger.debug("Skipping non-semester select due to error: %s", exc)
 
@@ -1873,7 +1884,7 @@ def _pick_target_semester(
             if preferred_semester in text.lower():
                 logger.info("Using TARGET_SEMESTER override: %s", text)
                 return value, text
-        logger.warning("TARGET_SEMESTER=%s not found in dropdown options.", preferred_semester)
+        raise RuntimeError(f"TARGET_SEMESTER={preferred_semester!r} not found in dropdown options.")
 
     # 2) Date-based default:
     #    Jan-May  -> HK2/(year-1)-year

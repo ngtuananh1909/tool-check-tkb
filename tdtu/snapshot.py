@@ -12,6 +12,7 @@ from tdtu.client import TDTUClient, sanitize_url
 from tdtu.exams.service import fetch_exam_schedule_http
 from tdtu.exceptions import TDTUError
 from tdtu.schedule.service import fetch_schedule_http, get_current_semester_http
+from tdtu.semester import resolve_target_semester
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,7 @@ def fetch_portal_snapshot(
     """
     logger.info("[tdtu.snapshot] Starting single-login portal snapshot")
     snapshot = PortalSnapshot()
+    target_sem = resolve_target_semester(selected_semester)
 
     try:
         with TDTUClient(student_id=student_id, password=password) as client:
@@ -66,7 +68,7 @@ def fetch_portal_snapshot(
             try:
                 sched = fetch_schedule_http(
                     client,
-                    selected_semester=selected_semester,
+                    selected_semester=target_sem,
                     max_weeks=weeks_ahead,
                     expected_week_start=expected_week_start,
                 )
@@ -80,7 +82,7 @@ def fetch_portal_snapshot(
             try:
                 exams = fetch_exam_schedule_http(
                     client,
-                    selected_semester=selected_semester,
+                    selected_semester=target_sem,
                 )
                 snapshot.exams = FetchResult(success=True, data=exams, source="http")
             except Exception as exc:
