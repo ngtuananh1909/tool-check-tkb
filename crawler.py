@@ -1859,8 +1859,15 @@ def _select_semester_if_available(page) -> bool:
                 logger.info("Semester is already selected: %s (%s)", current_value, target_text)
                 return False
 
-            select.select_option(target_value)
-            page.wait_for_load_state("domcontentloaded", timeout=30_000)
+            if hasattr(page, "expect_navigation"):
+                try:
+                    with page.expect_navigation(wait_until="domcontentloaded", timeout=PORTAL_CONTROL_TIMEOUT_MS):
+                        select.select_option(target_value)
+                except PlaywrightTimeoutError:
+                    page.wait_for_load_state("domcontentloaded", timeout=PORTAL_CONTROL_TIMEOUT_MS)
+            else:
+                select.select_option(target_value)
+                page.wait_for_load_state("domcontentloaded", timeout=PORTAL_CONTROL_TIMEOUT_MS)
             logger.info("Selected semester option: %s", target_text)
             return True
         except RuntimeError:
@@ -1963,6 +1970,15 @@ def _switch_to_week_view_if_available(page) -> bool:
 
     radio = page.locator(WEEKLY_SCHEDULE_RADIO_SELECTOR)
     label = page.locator(WEEKLY_SCHEDULE_LABEL_SELECTOR)
+    if radio.count() == 0 or label.count() == 0:
+        try:
+            page.wait_for_selector(
+                WEEKLY_SCHEDULE_LABEL_SELECTOR,
+                state="visible",
+                timeout=PORTAL_CONTROL_TIMEOUT_MS,
+            )
+        except PlaywrightTimeoutError:
+            pass
     if radio.count() == 0 or label.count() == 0:
         raise RuntimeError("TDTU weekly-schedule radio or label was not found.")
     if not label.first.is_visible():

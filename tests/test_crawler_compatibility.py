@@ -220,6 +220,83 @@ class TestCrawlerCompatibility(unittest.TestCase):
             )
         self.assertIn("hk9/2099-2100", str(cm.exception))
 
+    @patch.dict("os.environ", {"TARGET_SEMESTER": "HK2/2026-2027"})
+    def test_select_semester_waits_for_postback_navigation(self):
+        from contextlib import contextmanager
+        from crawler import _select_semester_if_available
+
+        events = []
+        opt1 = MagicMock()
+        opt1.get_attribute.return_value = "136"
+        opt1.inner_text.return_value = "HK1/2026-2027"
+        opt2 = MagicMock()
+        opt2.get_attribute.return_value = "137"
+        opt2.inner_text.return_value = "HK2/2026-2027"
+
+        select = MagicMock()
+        select.is_visible.return_value = True
+        select.input_value.return_value = "136"
+        select.locator.return_value.all.return_value = [opt1, opt2]
+        select.select_option.side_effect = lambda val: events.append(("select", val))
+
+        @contextmanager
+        def fake_expect_navigation(**kwargs):
+            events.append(("nav_enter", kwargs.get("wait_until")))
+            yield
+            events.append(("nav_exit",))
+
+        page = MagicMock()
+        page.locator.return_value.all.return_value = [select]
+        page.expect_navigation.side_effect = fake_expect_navigation
+
+        changed = _select_semester_if_available(page)
+        self.assertTrue(changed)
+        self.assertEqual(
+            events,
+            [("nav_enter", "domcontentloaded"), ("select", "137"), ("nav_exit",)],
+        )
+
+    def test_switch_to_week_view_waits_for_label_after_postback(self):
+        from crawler import (
+            WEEKLY_SCHEDULE_LABEL_SELECTOR,
+            WEEKLY_SCHEDULE_RADIO_SELECTOR,
+            WEEKLY_SCHEDULE_TABLE_SELECTOR,
+            _switch_to_week_view_if_available,
+        )
+
+        state = {"ready": False}
+        table_loc = MagicMock()
+        table_loc.count.return_value = 0
+
+        radio_loc = MagicMock()
+        radio_loc.count.side_effect = lambda: 1 if state["ready"] else 0
+        radio_loc.first.is_checked.return_value = False
+
+        label_loc = MagicMock()
+        label_loc.count.side_effect = lambda: 1 if state["ready"] else 0
+        label_loc.first.is_visible.return_value = True
+
+        def fake_locator(sel):
+            if sel == WEEKLY_SCHEDULE_TABLE_SELECTOR:
+                return table_loc
+            if sel == WEEKLY_SCHEDULE_RADIO_SELECTOR:
+                return radio_loc
+            if sel == WEEKLY_SCHEDULE_LABEL_SELECTOR:
+                return label_loc
+            return MagicMock()
+
+        def fake_wait(sel, **kwargs):
+            state["ready"] = True
+
+        page = MagicMock()
+        page.locator.side_effect = fake_locator
+        page.wait_for_selector.side_effect = fake_wait
+
+        changed = _switch_to_week_view_if_available(page)
+        self.assertTrue(changed)
+        page.wait_for_selector.assert_called_once()
+        label_loc.first.click.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
