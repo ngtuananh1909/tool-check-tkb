@@ -215,7 +215,11 @@ class TestServicesOrchestration(unittest.TestCase):
         include_next_btn: bool = False,
     ) -> str:
         opt_tags = "\n".join(
-            f'<option value="{val}"{" selected=\"selected\"" if sel else ""}>{txt}</option>'
+            '<option value="{val}"{sel}>{txt}</option>'.format(
+                val=val,
+                sel=' selected="selected"' if sel else "",
+                txt=txt,
+            )
             for val, txt, sel in options
         )
         week_end = week_start + dt.timedelta(days=6)
