@@ -43,6 +43,8 @@ def _parse_semester_label(text: str) -> tuple[str, int, int] | None:
     end_year = int(year_match.group(2))
 
     compact = re.sub(r"[\s/\-_]+", "", normalized)
+    if "duthinh" in compact:
+        return None
     if "hk1" in compact or "hocky1" in compact:
         kind = "hk1"
     elif "hk2" in compact or "hocky2" in compact:

@@ -44,6 +44,23 @@ def sanitize_url(url: Any) -> str:
     return sanitized
 
 
+def _extract_request_verification_token(html: str) -> str | None:
+    """Extract ASP.NET Core antiforgery hidden input value from the login HTML."""
+    if not html or not isinstance(html, str):
+        return None
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(html, "html.parser")
+    form = soup.find("form", class_=re.compile(r"login", re.IGNORECASE)) or soup
+    token_input = form.find("input", attrs={"name": "__RequestVerificationToken"})
+    if not token_input:
+        token_input = soup.find("input", attrs={"name": "__RequestVerificationToken"})
+    if not token_input:
+        return None
+    value = str(token_input.get("value") or "").strip()
+    return value or None
+
+
 def safe_request(
     session: requests.Session,
     method: str,
@@ -180,19 +197,28 @@ class TDTUClient:
             r1 = safe_request(self.session, "GET", PORTAL_LOGIN_URL, timeout=self.timeout)
             r1.raise_for_status()
 
+            csrf_token = _extract_request_verification_token(getattr(r1, "text", ""))
+            r1_cookie_names = list(r1.cookies.keys())
             logger.info(
-                "[tdtu.auth.diag] Step 1 GET /Login/: status=%d, content_type=%s, cookies=%s, headers=%s",
+                "[tdtu.auth.diag] Step 1 GET /Login/: status=%d, content_type=%s, cookies=%s, headers=%s, csrf_present=%s",
                 r1.status_code,
                 r1.headers.get("Content-Type", ""),
-                list(r1.cookies.keys()),
+                r1_cookie_names,
                 list(r1.request.headers.keys()),
+                bool(csrf_token),
             )
+            if not csrf_token and any("antiforgery" in name.lower() for name in r1_cookie_names):
+                logger.warning(
+                    "[tdtu.auth.diag] Antiforgery cookie present but __RequestVerificationToken input missing on /Login/"
+                )
 
             # 2. Submit credentials to SignIn API endpoint with full browser AJAX headers
             payload = {
                 "user": self.student_id,
                 "pass": self.password,
             }
+            if csrf_token:
+                payload["__RequestVerificationToken"] = csrf_token
             signin_headers = {
                 "Referer": PORTAL_LOGIN_URL,
                 "Origin": "https://old-stdportal.tdtu.edu.vn",
@@ -213,6 +239,14 @@ class TDTUClient:
                 allow_redirects=False,
                 timeout=self.timeout,
             )
+            if r2.status_code in (400, 403):
+                logger.warning(
+                    "[tdtu.auth.diag] Step 2 POST /Login/SignIn rejected: status=%d, content_type=%s, csrf_present=%s, cookies=%s",
+                    r2.status_code,
+                    r2.headers.get("Content-Type", ""),
+                    bool(csrf_token),
+                    list(r2.cookies.keys()),
+                )
             r2.raise_for_status()
 
             # 3. Parse JSON response

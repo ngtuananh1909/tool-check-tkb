@@ -1153,7 +1153,21 @@ def _click_exam_type_by_group(page, group: str) -> bool:
                 if not candidate.is_visible():
                     continue
                 candidate.click(timeout=10_000)
-                page.wait_for_load_state("domcontentloaded", timeout=30_000)
+                page.wait_for_load_state("domcontentloaded", timeout=PORTAL_CONTROL_TIMEOUT_MS)
+                expected_table = "#LichThi1_GiuaKyTable" if group == "midterm" else "#LichThi1_CuoiKyTable"
+                if hasattr(page, "wait_for_selector"):
+                    try:
+                        page.wait_for_selector(
+                            expected_table,
+                            state="attached",
+                            timeout=PORTAL_CONTROL_TIMEOUT_MS,
+                        )
+                    except PlaywrightTimeoutError:
+                        logger.debug(
+                            "Timed out waiting for exam table %s after clicking group=%s tab.",
+                            expected_table,
+                            group,
+                        )
                 logger.info("Selected exam type tab/button for group=%s using selector=%s", group, selector)
                 return True
         except Exception as exc:
