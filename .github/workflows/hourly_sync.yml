@@ -46,6 +46,7 @@ jobs:
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
       GOOGLE_CALENDAR_REQUIRED: ${{ secrets.GOOGLE_CALENDAR_REQUIRED }}
       TARGET_SEMESTER: ${{ vars.TARGET_SEMESTER || secrets.TARGET_SEMESTER }}
+      EXPORT_CALENDAR: ${{ secrets.export_calendar }}
       APP_TIMEZONE: Asia/Ho_Chi_Minh
 
     steps:

@@ -45,6 +45,9 @@ def classify_event_kind(title: str, url: str) -> str:
     ]):
         return "non_deadline"
 
+    if any(token in lower_title for token in ["is due", "đến hạn", "hết hạn"]):
+        return "due"
+
     if any(token in lower_title for token in ["should be completed", "cần hoàn thành"]):
         return "completion"
 

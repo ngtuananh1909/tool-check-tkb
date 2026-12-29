@@ -405,6 +405,79 @@ class RunHourlySyncTests(unittest.TestCase):
             ),
         )
 
+    @patch.dict(
+        os.environ,
+        {
+            "STUDENT_ID": "TEST_STUDENT_001",
+            "PASSWORD": "TEST_PASSWORD_NOT_A_SECRET",
+            "EXPORT_CALENDAR": "https://elearning.tdtu.edu.vn/calendar/export_execute.php?userid=1&authtoken=tok&preset_what=all&preset_time=weeknow",
+        },
+    )
+    @patch("tdtu.fetch_portal_snapshot")
+    @patch.object(calendar_sync, "sync_crawled_data_to_google_calendar", return_value=("", True))
+    @patch("elearning.PlaywrightElearningCrawler")
+    @patch("elearning.IcalElearningCrawler")
+    @patch.object(run_hour, "_load_dotenv")
+    def test_export_calendar_env_uses_ical_crawler_and_skips_playwright(
+        self,
+        mock_dotenv: MagicMock,
+        mock_ical_cls: MagicMock,
+        mock_pw_cls: MagicMock,
+        mock_sync: MagicMock,
+        mock_snapshot: MagicMock,
+    ) -> None:
+        mock_ical_cls.return_value.crawl_deadlines.return_value = MOCK_CRAWL_RESULT
+        mock_snapshot.return_value = PortalSnapshot(
+            semester=FetchResult(success=True, data="HK2/2026-2027"),
+            schedule=FetchResult(success=True, data=[]),
+            exams=FetchResult(success=True, data=[]),
+        )
+
+        run_hour.run_hourly_sync()
+
+        mock_ical_cls.return_value.crawl_deadlines.assert_called_once_with(
+            "https://elearning.tdtu.edu.vn/calendar/export_execute.php?userid=1&authtoken=tok&preset_what=all&preset_time=weeknow"
+        )
+        mock_pw_cls.assert_not_called()
+        self.assertEqual(mock_sync.call_args.kwargs["deadlines"], [])
+        self.assertEqual(mock_sync.call_args.kwargs["deadline_window"], (NOW, WINDOW_END))
+
+    @patch.dict(
+        os.environ,
+        {
+            "STUDENT_ID": "TEST_STUDENT_001",
+            "PASSWORD": "TEST_PASSWORD_NOT_A_SECRET",
+            "EXPORT_CALENDAR": "https://elearning.tdtu.edu.vn/calendar/export_execute.php?userid=1&authtoken=tok",
+        },
+    )
+    @patch("tdtu.fetch_portal_snapshot")
+    @patch.object(calendar_sync, "sync_crawled_data_to_google_calendar", return_value=("", True))
+    @patch("elearning.PlaywrightElearningCrawler")
+    @patch("elearning.IcalElearningCrawler")
+    @patch.object(run_hour, "_load_dotenv")
+    def test_ical_crawler_failure_fails_safe_with_none_deadlines(
+        self,
+        mock_dotenv: MagicMock,
+        mock_ical_cls: MagicMock,
+        mock_pw_cls: MagicMock,
+        mock_sync: MagicMock,
+        mock_snapshot: MagicMock,
+    ) -> None:
+        from elearning.exceptions import ElearningCrawlError
+
+        mock_ical_cls.return_value.crawl_deadlines.side_effect = ElearningCrawlError("feed error")
+        mock_snapshot.return_value = PortalSnapshot(
+            semester=FetchResult(success=True, data="HK2/2026-2027"),
+            schedule=FetchResult(success=True, data=[]),
+            exams=FetchResult(success=True, data=[]),
+        )
+
+        run_hour.run_hourly_sync()
+
+        mock_pw_cls.assert_not_called()
+        self.assertIsNone(mock_sync.call_args.kwargs["deadlines"])
+        self.assertIsNone(mock_sync.call_args.kwargs["deadline_window"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -398,18 +398,32 @@ def run_hourly_sync() -> None:
         deadline_window = None
 
         try:
-            from elearning import PlaywrightElearningCrawler
+            export_calendar_url = (
+                os.environ.get("EXPORT_CALENDAR")
+                or os.environ.get("export_calendar")
+                or ""
+            ).strip()
 
-            elearning_crawler = (
-                PlaywrightElearningCrawler()
-            )
+            if export_calendar_url:
+                from elearning import IcalElearningCrawler
 
-            crawl_res = (
-                elearning_crawler.crawl_deadlines(
-                    student_id,
-                    password,
+                elearning_crawler = IcalElearningCrawler(timezone=timezone)
+                crawl_res = elearning_crawler.crawl_deadlines(
+                    export_calendar_url,
                 )
-            )
+            else:
+                from elearning import PlaywrightElearningCrawler
+
+                elearning_crawler = (
+                    PlaywrightElearningCrawler()
+                )
+
+                crawl_res = (
+                    elearning_crawler.crawl_deadlines(
+                        student_id,
+                        password,
+                    )
+                )
 
             elearning_deadlines = crawl_res.items
 
