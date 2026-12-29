@@ -10,12 +10,18 @@ from elearning.exceptions import (
     ElearningCrawlError,
     ElearningError,
 )
+from elearning.ical_crawler import (
+    IcalElearningCrawler,
+    compute_ical_window,
+)
 
 __all__ = [
     "DeadlineCrawlResult",
     "ElearningAuthError",
     "ElearningCrawlError",
     "ElearningError",
+    "IcalElearningCrawler",
     "PlaywrightElearningCrawler",
     "compute_crawl_window",
+    "compute_ical_window",
 ]
