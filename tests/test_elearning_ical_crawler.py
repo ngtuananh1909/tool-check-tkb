@@ -78,6 +78,11 @@ class TestIcalElearningCrawler(unittest.TestCase):
         with self.assertRaises(ElearningAuthError):
             self.crawler.crawl_deadlines("", ref_dt=self.ref_dt)
 
+    def test_init_accepts_zoneinfo_object(self) -> None:
+        crawler = IcalElearningCrawler(timezone=APP_TZ)
+        self.assertEqual(crawler.tz, APP_TZ)
+        self.assertEqual(crawler.timezone, "Asia/Ho_Chi_Minh")
+
     @patch("elearning.ical_crawler.requests.get")
     def test_parse_and_filter_valid_ics(self, mock_get: MagicMock) -> None:
         # 2026-12-30T16:59:00Z == 2026-12-30T23:59:00+07:00

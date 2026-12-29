@@ -178,11 +178,15 @@ class IcalElearningCrawler:
     def __init__(
         self,
         timeout_ms: int = 30000,
-        timezone: str = "Asia/Ho_Chi_Minh",
+        timezone: str | ZoneInfo = "Asia/Ho_Chi_Minh",
     ):
         self.timeout_ms = timeout_ms
-        self.timezone = timezone
-        self.tz = ZoneInfo(timezone)
+        if isinstance(timezone, ZoneInfo):
+            self.tz = timezone
+            self.timezone = timezone.key or "Asia/Ho_Chi_Minh"
+        else:
+            self.timezone = timezone
+            self.tz = ZoneInfo(timezone)
 
     def crawl_deadlines(
         self,
